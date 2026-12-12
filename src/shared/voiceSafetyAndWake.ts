@@ -709,3 +709,155 @@ export function parseStructuredMessageBlocks(rawText: string): MessageBlock[] {
   flushLists();
   return blocks;
 }
+
+export const LANGUAGE_SWITCH_CONFIRM_BY_LANG: Record<AppLang, string> = {
+  hi: 'ठीक है, अब मैं हिंदी में बोलूँगा।',
+  mr: 'ठीक आहे, आता मी मराठीत बोलेन.',
+  gu: 'બરાબર, હવે હું ગુજરાતીમાં બોલીશ.',
+  te: 'సరే, ఇక నేను తెలుగులో మాట్లాడతాను.',
+  kn: 'ಸರಿ, ಇನ್ನು ಮುಂದೆ ನಾನು ಕನ್ನಡದಲ್ಲಿ ಮಾತನಾಡುತ್ತೇನೆ.',
+  bn: 'ঠিক আছে, এখন আমি বাংলায় বলব।',
+  ta: 'சரி, இனி நான் தமிழில் பேசுகிறேன்.',
+  en: 'Okay, I will speak in English now.',
+};
+
+export interface LanguageSwitchMatch {
+  targetLang: AppLang;
+  trailingCommand: string;
+}
+
+const LANG_ALIAS_ENTRIES: ReadonlyArray<{ lang: AppLang; aliases: readonly string[] }> = [
+  {
+    lang: 'hi',
+    aliases: ['hindi', 'हिन्दी', 'हिंदी', 'हिंदि', 'हिन्दि'],
+  },
+  {
+    lang: 'mr',
+    aliases: ['marathi', 'मराठीमध्ये', 'मराठीत', 'मराठी', 'मराठि'],
+  },
+  {
+    lang: 'gu',
+    aliases: ['gujarati', 'gujrati', 'ગુજરાતીમાં', 'ગુજરાતી', 'गुजराती'],
+  },
+  {
+    lang: 'te',
+    aliases: ['telugu', 'telgu', 'తెలుగులో', 'తెలుగు', 'तेलुगु', 'तेलुगू'],
+  },
+  {
+    lang: 'kn',
+    aliases: ['kannada', 'kanada', 'ಕನ್ನಡದಲ್ಲಿ', 'ಕನ್ನಡ', 'कन्नड़', 'कन्नड'],
+  },
+  {
+    lang: 'bn',
+    aliases: ['bengali', 'bangla', 'বাংলায়', 'বাংলায়', 'বাংলা', 'बंगाली', 'बांग्ला'],
+  },
+  {
+    lang: 'ta',
+    aliases: ['tamil', 'தமிழில்', 'தமிழ்', 'तमिल'],
+  },
+  {
+    lang: 'en',
+    aliases: [
+      'english',
+      'angrezi',
+      'angreji',
+      'अंग्रेजी',
+      'अंग्रेज़ी',
+      'इंग्लिश',
+      'इंग्रजीत',
+      'इंग्रजी',
+      'અંગ્રેજીમાં',
+      'અંગ્રેજી',
+      'ఇంగ్లీష్',
+      'ಇಂಗ್ಲಿಷ್',
+      'ইংরেজি',
+      'ஆங்கிலம்',
+    ],
+  },
+];
+
+const SORTED_LANG_ALIASES: ReadonlyArray<{ alias: string; lang: AppLang; escaped: string }> =
+  LANG_ALIAS_ENTRIES.flatMap((entry) =>
+    entry.aliases.map((alias) => ({
+      alias,
+      lang: entry.lang,
+      escaped: escapeRegExp(alias),
+    }))
+  ).sort((a, b) => b.alias.length - a.alias.length);
+
+const LANG_TOKEN_ALT = SORTED_LANG_ALIASES.map((e) => e.escaped).join('|');
+
+function lookupLangAlias(rawToken: string): AppLang | null {
+  const norm = rawToken.trim().toLowerCase();
+  const found = SORTED_LANG_ALIASES.find((e) => e.alias.toLowerCase() === norm);
+  return found ? found.lang : null;
+}
+
+function cleanTrailingAfterSwitch(raw: string): string {
+  return raw
+    .replace(/^[\s,.:;!?।|—–-]+/, '')
+    .replace(/^(?:and|aur|ani|ane|और|आणि|અને)\s+/i, '')
+    .trim();
+}
+
+const STANDALONE_OR_PUNCT_SWITCH_RE = new RegExp(
+  `^(?:please\\s+|plz\\s+)?(${LANG_TOKEN_ALT})(?:\\s+(?:language|bhasha|भाषा|ભાષા|please|plz))?(?:\\s*([,.:;!?।|-])\\s*(.*)|\\s*)$`,
+  'iu'
+);
+
+const PREFIX_VERB_SWITCH_RE = new RegExp(
+  `^(?:please\\s+|plz\\s+)?(?:switch|change|set|talk|speak|reply|answer|respond|bolo|bola|bol|boliye|baat\\s+karo|बोलो|बोला|બોલો)(?:\\s+(?:language|bhasha))?(?:\\s+(?:to|in|into|mein|me|madhe|madhye|ma|lo|alli|te|il|में|मध्ये|માં))?\\s+(${LANG_TOKEN_ALT})(?:\\s+(?:language|bhasha|please|plz|mein|me|madhe|madhye|ma))?(?:$|\\s*[,.:;!?।|-]\\s*|\\s+)(.*)$`,
+  'iu'
+);
+
+const LANG_FIRST_VERB_SWITCH_RE = new RegExp(
+  `^(?:please\\s+|plz\\s+)?(${LANG_TOKEN_ALT})(?:\\s+(?:mein|me|madhe|madhye|ma|maa|lo|alli|te|il|में|मध्ये|માં|లో|ಅಲ್ಲಿ|য়|ில்|language|bhasha|भाषा|ભાષા))?\\s+(?:baat\\s+karo|bolo\\s+na|bolo|bola|bol|boliye|bolna|kaho|batao|sanga|kahiye|matladu|matladandi|matadu|matadi|pesu|pesunga|switch|mode|बोलो|बोलिए|बोला|बोल|बताओ|सांगा|सांग|बात\\s+करो|બોલો|વાત\\s+કરો|మాట్లాడు|మాట్లాడండి|చెప్పు|ಮಾತನಾಡಿ|ಮಾತಾಡು|ಹೇಳಿ|বলো|বলুন|பேசு|பேசுங்கள்|சொல்லு)(?:$|\\s*[,.:;!?।|-]\\s*|\\s+)(.*)$`,
+  'iu'
+);
+
+/**
+ * Explicit spoken language-switch detector across all 8 supported languages.
+ * Does NOT attempt per-sentence language auto-detection; matches only when
+ * the user explicitly names a supported language to switch (standalone or with
+ * a switch phrase), optionally carrying a trailing command to run right after.
+ */
+export function matchLanguageSwitchCommand(text: string): LanguageSwitchMatch | null {
+  const clean = text.trim();
+  if (!clean) return null;
+
+  const prefixMatch = clean.match(PREFIX_VERB_SWITCH_RE);
+  if (prefixMatch) {
+    const targetLang = lookupLangAlias(prefixMatch[1]);
+    if (targetLang) {
+      return {
+        targetLang,
+        trailingCommand: cleanTrailingAfterSwitch(prefixMatch[2] || ''),
+      };
+    }
+  }
+
+  const langFirstMatch = clean.match(LANG_FIRST_VERB_SWITCH_RE);
+  if (langFirstMatch) {
+    const targetLang = lookupLangAlias(langFirstMatch[1]);
+    if (targetLang) {
+      return {
+        targetLang,
+        trailingCommand: cleanTrailingAfterSwitch(langFirstMatch[2] || ''),
+      };
+    }
+  }
+
+  const standaloneMatch = clean.match(STANDALONE_OR_PUNCT_SWITCH_RE);
+  if (standaloneMatch) {
+    const targetLang = lookupLangAlias(standaloneMatch[1]);
+    if (targetLang) {
+      return {
+        targetLang,
+        trailingCommand: cleanTrailingAfterSwitch(standaloneMatch[3] || ''),
+      };
+    }
+  }
+
+  return null;
+}
+

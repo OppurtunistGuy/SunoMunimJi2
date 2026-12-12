@@ -159,6 +159,8 @@ import {
   DEFAULT_STOP_KEYWORDS,
   DEFAULT_WAKE_WORD,
   detectAbusiveLanguage,
+  LANGUAGE_SWITCH_CONFIRM_BY_LANG,
+  matchLanguageSwitchCommand,
   matchWakeOrStopPhrase,
   mergeTranscriptChunk,
   type HumanVoiceName,
@@ -918,28 +920,30 @@ export default function App() {
       } catch {
         // ignore storage errors
       }
-      setBootstrap(data);
-      setPendingConfirmation(data.pendingConfirmation);
-      void listAbuseAuditLogsInFirestore(user.uid)
-        .then((audits) => setAbuseAuditLogs(audits))
-        .catch(() => {});
-
       const shopId = data.shop.id;
       const firestoreLang = data.shop.preferredLanguage;
+      const validFirestoreLang =
+        firestoreLang && isValidAppLang(firestoreLang) ? firestoreLang : null;
       let localShopLang: AppLang | null = null;
+      let lastPickedLang: AppLang | null = null;
       try {
-        const stored = localStorage.getItem(`voicemunim_lang_${shopId}`);
-        if (isValidAppLang(stored)) {
-          localShopLang = stored;
+        const storedShop = localStorage.getItem(`voicemunim_lang_${shopId}`);
+        if (isValidAppLang(storedShop)) {
+          localShopLang = storedShop;
+        }
+        const storedLast = localStorage.getItem('voicemunim_last_lang');
+        if (isValidAppLang(storedLast)) {
+          lastPickedLang = storedLast;
         }
       } catch {
         // ignore storage errors
       }
 
-      const resolvedLang =
-        firestoreLang && isValidAppLang(firestoreLang) ? firestoreLang : localShopLang;
+      // User's last picked language wins over stale/default Firestore preferredLanguage
+      const resolvedLang = localShopLang || lastPickedLang || validFirestoreLang;
 
       if (resolvedLang) {
+        data.shop = { ...data.shop, preferredLanguage: resolvedLang };
         langRef.current = resolvedLang;
         setLang(resolvedLang);
         try {
@@ -948,13 +952,18 @@ export default function App() {
         } catch {
           // ignore storage errors
         }
-        if (!firestoreLang) {
+        if (resolvedLang !== validFirestoreLang) {
           void updateShopPreferredLanguage(user.uid, shopId, resolvedLang).catch(() => {});
         }
       } else {
         setLanguagePickerFirstLaunch(true);
         setLanguagePickerOpen(true);
       }
+      setBootstrap(data);
+      setPendingConfirmation(data.pendingConfirmation);
+      void listAbuseAuditLogsInFirestore(user.uid)
+        .then((audits) => setAbuseAuditLogs(audits))
+        .catch(() => {});
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Failed to load shop data';
       setBootstrapError(msg);
@@ -1960,10 +1969,32 @@ export default function App() {
       return;
     }
 
-    const cleanCommandText =
+    let cleanCommandText =
       stopOrWake.type === 'wake' && stopOrWake.trailingCommand.trim().length > 0
         ? stopOrWake.trailingCommand.trim()
         : trimmed;
+
+    // Phase 3: Explicit spoken language switch mid-session (all 8 languages + optional trailing command)
+    const langSwitch = matchLanguageSwitchCommand(cleanCommandText);
+    if (langSwitch) {
+      const { targetLang, trailingCommand } = langSwitch;
+      interruptOngoingTurn();
+      const switchAudioCtrl = ensureAudioController();
+      switchAudioCtrl.unlockOutputSynchronously();
+      if (!trailingCommand) {
+        appendTranscript('user', cleanCommandText);
+        await applyMidSessionLanguageSwitch(targetLang, {
+          appendConfirmBubble: true,
+          speakConfirm: true,
+        });
+        return;
+      }
+      await applyMidSessionLanguageSwitch(targetLang, {
+        appendConfirmBubble: false,
+        speakConfirm: false,
+      });
+      cleanCommandText = trailingCommand;
+    }
 
     // Instant barge-in cancellation for rapid back-to-back questions + immediate multilingual ack
     interruptOngoingTurn();
@@ -2782,9 +2813,10 @@ export default function App() {
     }
   };
 
-  const handleSelectLanguage = async (nextLang: AppLang) => {
-    setLanguagePickerOpen(false);
-    setLanguagePickerFirstLaunch(false);
+  const applyMidSessionLanguageSwitch = async (
+    nextLang: AppLang,
+    opts?: { speakConfirm?: boolean; appendConfirmBubble?: boolean }
+  ) => {
     langRef.current = nextLang;
     setLang(nextLang);
     const shopId = bootstrapRef.current?.shop.id;
@@ -2796,9 +2828,10 @@ export default function App() {
     } catch {
       // ignore storage errors
     }
-    if (isMicActive) {
-      await stopLiveVoice();
-    }
+
+    // Update browser SpeechRecognition locale seamlessly without dropping direct-command session
+    wakeEngineRef.current?.updateConfig({ lang: nextLang });
+
     if (juryModeRef.current && shopId) {
       await updateJuryPreferredLanguage(shopId, nextLang);
       await refreshBootstrap();
@@ -2817,10 +2850,33 @@ export default function App() {
         showToast(err instanceof Error ? err.message : 'Failed to save language', 'error');
       }
     }
+
+    const confirmText = LANGUAGE_SWITCH_CONFIRM_BY_LANG[nextLang];
     showToast(
       UI_COPY[nextLang].app.languageSaved(LANGUAGE_META_BY_CODE[nextLang].nativeName),
       'success'
     );
+    if (opts?.appendConfirmBubble) {
+      appendTranscript('assistant', confirmText);
+    }
+    if (opts?.speakConfirm) {
+      queueMicrotask(() => {
+        void speakMunimText(confirmText);
+      });
+    }
+  };
+
+  const handleSelectLanguage = async (nextLang: AppLang) => {
+    setLanguagePickerOpen(false);
+    setLanguagePickerFirstLaunch(false);
+    const isUsingLiveWs = Boolean(wsRef.current);
+    if (isMicActive && isUsingLiveWs) {
+      await stopLiveVoice();
+    }
+    await applyMidSessionLanguageSwitch(nextLang, {
+      speakConfirm: isMicActiveRef.current && !isUsingLiveWs,
+      appendConfirmBubble: false,
+    });
   };
 
   const handleSaveVoiceSettings = async (input: {
@@ -2924,7 +2980,21 @@ export default function App() {
     setPendingConfirmation(null);
     setDuplicateWarning(null);
     setActiveTab('counter');
-    const data = getJuryBootstrap(langRef.current);
+    let preferredLocalLang: AppLang | null = null;
+    try {
+      const storedLast = localStorage.getItem('voicemunim_last_lang');
+      if (isValidAppLang(storedLast)) {
+        preferredLocalLang = storedLast;
+      }
+    } catch {
+      // ignore storage errors
+    }
+    const activeJuryLang = preferredLocalLang || langRef.current;
+    const data = getJuryBootstrap(activeJuryLang);
+    if (preferredLocalLang && data.shop.preferredLanguage !== preferredLocalLang) {
+      data.shop = { ...data.shop, preferredLanguage: preferredLocalLang };
+      void updateJuryPreferredLanguage(data.shop.id, preferredLocalLang).catch(() => {});
+    }
     setBootstrap(data);
     setPendingConfirmation(data.pendingConfirmation);
     if (data.shop.preferredLanguage && isValidAppLang(data.shop.preferredLanguage)) {
